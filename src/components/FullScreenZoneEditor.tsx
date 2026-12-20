@@ -4,9 +4,11 @@ import {
   ChevronUp,
   Contrast,
   Layers,
+  Move,
   Plus,
   RotateCw,
   Scissors,
+  Square,
   Tag,
   Trash2,
   X,
@@ -39,6 +41,47 @@ interface FullScreenZoneEditorProps {
 }
 
 type OpenMenu = 'split' | 'name' | 'phase' | null;
+type EdgeSide = 'top' | 'right' | 'bottom' | 'left';
+
+interface ViewState {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+type ActiveDrag =
+  | { kind: 'corner'; zoneId: string; cornerIdx: 0 | 1 | 2 | 3; pointerId: number }
+  | {
+      kind: 'edge';
+      zoneId: string;
+      side: EdgeSide;
+      startPt: NormPoint;
+      startCorners: QuadCorners;
+      pointerId: number;
+    }
+  | {
+      kind: 'move';
+      zoneId: string;
+      startPt: NormPoint;
+      startCorners: QuadCorners;
+      pointerId: number;
+    }
+  | { kind: 'scissor'; pointerId: number }
+  | {
+      kind: 'pan';
+      startX: number;
+      startY: number;
+      startPanX: number;
+      startPanY: number;
+      pointerId: number;
+    }
+  | null;
+
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 6;
+const FIT_PAD = 10;
+const EDGE_OVERSCROLL = 32; // Breathing room so edge/corner dots remain easy to grab at max scroll
+const MIN_SPAN = 0.03;
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -86,6 +129,61 @@ function getQuadXRange(q: QuadCorners): { minX: number; maxX: number; minY: numb
   };
 }
 
+function midpoint(a: NormPoint, b: NormPoint): NormPoint {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function computeBaseSize(
+  vpW: number,
+  vpH: number,
+  imgW: number,
+  imgH: number,
+): { w: number; h: number } {
+  const safeVpW = Math.max(120, vpW - FIT_PAD * 2);
+  const safeVpH = Math.max(120, vpH - FIT_PAD * 2);
+  const aspect = Math.max(0.05, imgW / Math.max(1, imgH));
+  let w = safeVpW;
+  let h = w / aspect;
+  if (h > safeVpH) {
+    h = safeVpH;
+    w = h * aspect;
+  }
+  return { w: Math.max(80, w), h: Math.max(80, h) };
+}
+
+function clampViewState(
+  nextZoom: number,
+  rawPanX: number,
+  rawPanY: number,
+  baseW: number,
+  baseH: number,
+  vpW: number,
+  vpH: number,
+): ViewState {
+  const zoom = clamp(nextZoom, MIN_ZOOM, MAX_ZOOM);
+  const sw = baseW * zoom;
+  const sh = baseH * zoom;
+
+  const panX =
+    sw <= vpW
+      ? (vpW - sw) / 2
+      : clamp(rawPanX, vpW - sw - EDGE_OVERSCROLL, EDGE_OVERSCROLL);
+
+  const panY =
+    sh <= vpH
+      ? (vpH - sh) / 2
+      : clamp(rawPanY, vpH - sh - EDGE_OVERSCROLL, EDGE_OVERSCROLL);
+
+  return { zoom, panX, panY };
+}
+
+function cloneZones(list: ScanZone[]): ScanZone[] {
+  return list.map((z) => ({
+    ...z,
+    corners: z.corners.map((c) => ({ ...c })) as QuadCorners,
+  }));
+}
+
 export function FullScreenZoneEditor({
   open,
   imageSrc,
@@ -106,23 +204,45 @@ export function FullScreenZoneEditor({
 
   const [imgReady, setImgReady] = useState(false);
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 800, h: 1100 });
-  const [zoom, setZoom] = useState<number>(1);
+  const [vpSize, setVpSize] = useState<{ w: number; h: number }>({ w: 360, h: 640 });
+  const [view, setView] = useState<ViewState>({ zoom: 1, panX: 0, panY: 0 });
   const [scissorX, setScissorX] = useState<number>(0.5);
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(zones[0]?.id ?? null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [draftRename, setDraftRename] = useState<string>('');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Corner & scissor drag state
-  const activeDragRef = useRef<
-    | { kind: 'corner'; zoneId: string; cornerIdx: 0 | 1 | 2 | 3 }
-    | { kind: 'scissor' }
-    | null
-  >(null);
+  // Local zones buffer for zero-lag 60fps dragging; committed to parent on pointerup
+  const [localZones, setLocalZones] = useState<ScanZone[]>(zones);
+  const localZonesRef = useRef<ScanZone[]>(zones);
+  const isDraggingZoneRef = useRef(false);
 
-  // 2-finger pinch tracking
+  // Keep latest layout/view in refs for smooth multi-touch event handlers
+  const viewRef = useRef<ViewState>(view);
+  const vpSizeRef = useRef(vpSize);
+  const baseSize = computeBaseSize(vpSize.w, vpSize.h, imgSize.w, imgSize.h);
+  const baseSizeRef = useRef(baseSize);
+
+  viewRef.current = view;
+  vpSizeRef.current = vpSize;
+  baseSizeRef.current = baseSize;
+
+  // Sync local zones from parent when NOT actively dragging
+  useEffect(() => {
+    if (!isDraggingZoneRef.current) {
+      localZonesRef.current = zones;
+      setLocalZones(zones);
+    }
+  }, [zones]);
+
+  const activeDragRef = useRef<ActiveDrag>(null);
   const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
-  const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
+  const pinchRef = useRef<{
+    startDist: number;
+    startZoom: number;
+    anchorImgX: number;
+    anchorImgY: number;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -131,12 +251,60 @@ export function FullScreenZoneEditor({
     }, 1800);
   }, []);
 
-  // Load image into memory whenever opened or src changes
+  const commitView = useCallback((next: ViewState) => {
+    viewRef.current = next;
+    setView(next);
+  }, []);
+
+  const resetViewToFit = useCallback(
+    (vpW: number, vpH: number, iW: number, iH: number) => {
+      const b = computeBaseSize(vpW, vpH, iW, iH);
+      const fitted = clampViewState(1, (vpW - b.w) / 2, (vpH - b.h) / 2, b.w, b.h, vpW, vpH);
+      commitView(fitted);
+    },
+    [commitView],
+  );
+
+  // Observe viewport size (handles rotation, resize, mobile chrome toolbar hide/show)
+  useEffect(() => {
+    if (!open) return;
+    const el = viewportRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setVpSize({ w: rect.width, h: rect.height });
+      }
+    };
+    measure();
+
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('orientationchange', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('orientationchange', measure);
+    };
+  }, [open]);
+
+  // Re-clamp pan cleanly whenever viewport size or image dimensions change
+  useEffect(() => {
+    if (!open || !imgReady) return;
+    const b = computeBaseSize(vpSize.w, vpSize.h, imgSize.w, imgSize.h);
+    const cur = viewRef.current;
+    if (cur.zoom <= 1.001) {
+      resetViewToFit(vpSize.w, vpSize.h, imgSize.w, imgSize.h);
+    } else {
+      commitView(clampViewState(cur.zoom, cur.panX, cur.panY, b.w, b.h, vpSize.w, vpSize.h));
+    }
+  }, [open, imgReady, vpSize.w, vpSize.h, imgSize.w, imgSize.h, commitView, resetViewToFit]);
+
+  // Load image whenever opened or src changes
   useEffect(() => {
     if (!open) return;
     setImgReady(false);
     setOpenMenu(null);
-    setZoom(1);
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -153,7 +321,7 @@ export function FullScreenZoneEditor({
     const swap = rotation === 90 || rotation === 270;
     const natW = swap ? img.naturalHeight : img.naturalWidth;
     const natH = swap ? img.naturalWidth : img.naturalHeight;
-    const scale = Math.min(1, 1400 / Math.max(natW, natH));
+    const scale = Math.min(1, 1600 / Math.max(natW, natH));
     const drawW = Math.max(1, Math.round(natW * scale));
     const drawH = Math.max(1, Math.round(natH * scale));
     setImgSize({ w: drawW, h: drawH });
@@ -173,21 +341,26 @@ export function FullScreenZoneEditor({
     const imgH = swap ? drawW : drawH;
     ctx.drawImage(img, -imgW / 2, -imgH / 2, imgW, imgH);
     ctx.restore();
-  }, [open, imgReady, rotation]);
+
+    const vp = viewportRef.current?.getBoundingClientRect();
+    if (vp && vp.width > 0 && vp.height > 0) {
+      resetViewToFit(vp.width, vp.height, drawW, drawH);
+    }
+  }, [open, imgReady, rotation, resetViewToFit]);
 
   // Keep selected zone valid and sync rename draft
   useEffect(() => {
     if (!open) return;
-    if (zones.length === 0) {
+    if (localZones.length === 0) {
       setSelectedZoneId(null);
       setDraftRename('');
       if (openMenu === 'name' || openMenu === 'phase') setOpenMenu(null);
       return;
     }
-    const found = zones.find((z) => z.id === selectedZoneId) ?? zones[0];
+    const found = localZones.find((z) => z.id === selectedZoneId) ?? localZones[0];
     if (found.id !== selectedZoneId) setSelectedZoneId(found.id);
     setDraftRename(found.label);
-  }, [open, zones, selectedZoneId, openMenu]);
+  }, [open, localZones, selectedZoneId, openMenu]);
 
   // Lock page scroll while full-screen editor is open
   useEffect(() => {
@@ -199,11 +372,53 @@ export function FullScreenZoneEditor({
     };
   }, [open]);
 
-  const activeZone = zones.find((z) => z.id === selectedZoneId) ?? zones[0] ?? null;
+  // Zoom keeping a specific viewport-client coordinate anchored directly under cursor/fingers
+  const zoomAtClientPoint = useCallback(
+    (clientX: number, clientY: number, targetZoom: number) => {
+      const vpRect = viewportRef.current?.getBoundingClientRect();
+      if (!vpRect) return;
+      const cur = viewRef.current;
+      const b = baseSizeRef.current;
+      const focusX = clientX - vpRect.left;
+      const focusY = clientY - vpRect.top;
+      const imgX = (focusX - cur.panX) / cur.zoom;
+      const imgY = (focusY - cur.panY) / cur.zoom;
+      const nextZoom = clamp(targetZoom, MIN_ZOOM, MAX_ZOOM);
+      const rawPanX = focusX - imgX * nextZoom;
+      const rawPanY = focusY - imgY * nextZoom;
+      commitView(clampViewState(nextZoom, rawPanX, rawPanY, b.w, b.h, vpRect.width, vpRect.height));
+    },
+    [commitView],
+  );
+
+  // Desktop mouse wheel zoom centered on cursor
+  useEffect(() => {
+    if (!open) return;
+    const el = viewportRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      zoomAtClientPoint(e.clientX, e.clientY, viewRef.current.zoom * factor);
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [open, zoomAtClientPoint]);
+
+  const activeZone = localZones.find((z) => z.id === selectedZoneId) ?? localZones[0] ?? null;
   const presets: SelectionPresetRule[] = rules.selectionPresets ?? [];
   const labelPrefix = rules.autoLabelPrefix?.trim() || 'Selection';
 
+  // Exact analytical inverse from screen client coords to normalized [0..1] image coords
   const getStageNorm = (clientX: number, clientY: number): NormPoint => {
+    const vpRect = viewportRef.current?.getBoundingClientRect();
+    const cur = viewRef.current;
+    const b = baseSizeRef.current;
+    if (vpRect && b.w > 0 && b.h > 0 && cur.zoom > 0) {
+      const x = (clientX - vpRect.left - cur.panX) / (b.w * cur.zoom);
+      const y = (clientY - vpRect.top - cur.panY) / (b.h * cur.zoom);
+      return { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
+    }
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return { x: 0.5, y: 0.5 };
     return {
@@ -212,80 +427,251 @@ export function FullScreenZoneEditor({
     };
   };
 
-  // Multi-touch pinch-to-zoom handler on the scrollable photo area
-  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'touch') {
-      touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (touchPointersRef.current.size === 2) {
-        activeDragRef.current = null; // Cancel single-finger corner/scissor drag during pinch
-        const pts = Array.from(touchPointersRef.current.values());
-        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-        pinchRef.current = { startDist: Math.max(12, dist), startZoom: zoom };
+  const updateLocalZones = (next: ScanZone[]) => {
+    localZonesRef.current = next;
+    setLocalZones(next);
+  };
+
+  const commitZonesToParent = (next: ScanZone[]) => {
+    const normalized = next.map((z) => ({ ...z, corners: normalizeQuadCorners(z.corners) }));
+    localZonesRef.current = normalized;
+    setLocalZones(normalized);
+    onZonesChange(normalized);
+  };
+
+  // Capture-phase touch tracking ensures 2-finger pinch ALWAYS works even if finger 1 landed on a dot/scissor
+  const handleViewportPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch') return;
+    touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touchPointersRef.current.size === 2) {
+      // Cancel any single-finger drag cleanly and lock onto exact midpoint under fingers
+      if (isDraggingZoneRef.current) {
+        isDraggingZoneRef.current = false;
+        commitZonesToParent(localZonesRef.current);
       }
+      activeDragRef.current = null;
+      const vpRect = viewportRef.current?.getBoundingClientRect();
+      if (!vpRect) return;
+      const pts = Array.from(touchPointersRef.current.values());
+      const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) / 2 - vpRect.left;
+      const midY = (pts[0].y + pts[1].y) / 2 - vpRect.top;
+      const cur = viewRef.current;
+      pinchRef.current = {
+        startDist: dist,
+        startZoom: cur.zoom,
+        anchorImgX: (midX - cur.panX) / cur.zoom,
+        anchorImgY: (midY - cur.panY) / cur.zoom,
+      };
     }
+  };
+
+  // Start 1-finger pan when user drags empty photo area
+  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (openMenu) setOpenMenu(null);
+    if (touchPointersRef.current.size >= 2) return;
+    if (activeDragRef.current) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+
+    const cur = viewRef.current;
+    activeDragRef.current = {
+      kind: 'pan',
+      startX: e.clientX,
+      startY: e.clientY,
+      startPanX: cur.panX,
+      startPanY: cur.panY,
+      pointerId: e.pointerId,
+    };
   };
 
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch' && touchPointersRef.current.has(e.pointerId)) {
       touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // TRUE focal-point 2-finger pinch zoom + simultaneous 2-finger pan
       if (touchPointersRef.current.size === 2 && pinchRef.current) {
         e.preventDefault();
+        const vpRect = viewportRef.current?.getBoundingClientRect();
+        if (!vpRect) return;
         const pts = Array.from(touchPointersRef.current.values());
-        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-        const nextZoom = clamp(pinchRef.current.startZoom * (dist / pinchRef.current.startDist), 1, 4);
-        setZoom(Number(nextZoom.toFixed(2)));
+        const dist = Math.max(12, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        const curMidX = (pts[0].x + pts[1].x) / 2 - vpRect.left;
+        const curMidY = (pts[0].y + pts[1].y) / 2 - vpRect.top;
+
+        const nextZoom = clamp(
+          pinchRef.current.startZoom * (dist / pinchRef.current.startDist),
+          MIN_ZOOM,
+          MAX_ZOOM,
+        );
+        const rawPanX = curMidX - pinchRef.current.anchorImgX * nextZoom;
+        const rawPanY = curMidY - pinchRef.current.anchorImgY * nextZoom;
+        const b = baseSizeRef.current;
+        commitView(clampViewState(nextZoom, rawPanX, rawPanY, b.w, b.h, vpRect.width, vpRect.height));
         return;
       }
     }
 
     const drag = activeDragRef.current;
-    if (!drag) return;
+    if (!drag || drag.pointerId !== e.pointerId) return;
     e.preventDefault();
+
+    if (drag.kind === 'pan') {
+      const vp = vpSizeRef.current;
+      const b = baseSizeRef.current;
+      const cur = viewRef.current;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+      commitView(
+        clampViewState(
+          cur.zoom,
+          drag.startPanX + dx,
+          drag.startPanY + dy,
+          b.w,
+          b.h,
+          vp.w,
+          vp.h,
+        ),
+      );
+      return;
+    }
+
     const pt = getStageNorm(e.clientX, e.clientY);
 
     if (drag.kind === 'scissor') {
-      setScissorX(clamp(pt.x, 0.03, 0.97));
+      setScissorX(clamp(pt.x, 0.02, 0.98));
       return;
     }
 
     if (drag.kind === 'corner') {
-      onZonesChange(
-        zones.map((z) => {
+      updateLocalZones(
+        localZonesRef.current.map((z) => {
           if (z.id !== drag.zoneId) return z;
           const nextCorners = z.corners.map((c) => ({ ...c })) as QuadCorners;
           nextCorners[drag.cornerIdx] = pt;
           return { ...z, corners: nextCorners };
         }),
       );
+      return;
+    }
+
+    if (drag.kind === 'edge') {
+      const sc = drag.startCorners;
+      const dx = pt.x - drag.startPt.x;
+      const dy = pt.y - drag.startPt.y;
+      const nextCorners = sc.map((c) => ({ ...c })) as QuadCorners;
+
+      if (drag.side === 'top') {
+        const minDy = Math.max(-sc[0].y, -sc[1].y);
+        const maxDy = Math.min(
+          1 - sc[0].y,
+          1 - sc[1].y,
+          sc[3].y - sc[0].y - MIN_SPAN,
+          sc[2].y - sc[1].y - MIN_SPAN,
+        );
+        const sdy = clamp(dy, minDy, Math.max(minDy, maxDy));
+        nextCorners[0] = { x: sc[0].x, y: sc[0].y + sdy };
+        nextCorners[1] = { x: sc[1].x, y: sc[1].y + sdy };
+      } else if (drag.side === 'bottom') {
+        const minDy = Math.max(
+          -sc[3].y,
+          -sc[2].y,
+          sc[0].y - sc[3].y + MIN_SPAN,
+          sc[1].y - sc[2].y + MIN_SPAN,
+        );
+        const maxDy = Math.min(1 - sc[3].y, 1 - sc[2].y);
+        const sdy = clamp(dy, Math.min(minDy, maxDy), maxDy);
+        nextCorners[2] = { x: sc[2].x, y: sc[2].y + sdy };
+        nextCorners[3] = { x: sc[3].x, y: sc[3].y + sdy };
+      } else if (drag.side === 'left') {
+        const minDx = Math.max(-sc[0].x, -sc[3].x);
+        const maxDx = Math.min(
+          1 - sc[0].x,
+          1 - sc[3].x,
+          sc[1].x - sc[0].x - MIN_SPAN,
+          sc[2].x - sc[3].x - MIN_SPAN,
+        );
+        const sdx = clamp(dx, minDx, Math.max(minDx, maxDx));
+        nextCorners[0] = { x: sc[0].x + sdx, y: sc[0].y };
+        nextCorners[3] = { x: sc[3].x + sdx, y: sc[3].y };
+      } else if (drag.side === 'right') {
+        const minDx = Math.max(
+          -sc[1].x,
+          -sc[2].x,
+          sc[0].x - sc[1].x + MIN_SPAN,
+          sc[3].x - sc[2].x + MIN_SPAN,
+        );
+        const maxDx = Math.min(1 - sc[1].x, 1 - sc[2].x);
+        const sdx = clamp(dx, Math.min(minDx, maxDx), maxDx);
+        nextCorners[1] = { x: sc[1].x + sdx, y: sc[1].y };
+        nextCorners[2] = { x: sc[2].x + sdx, y: sc[2].y };
+      }
+
+      updateLocalZones(
+        localZonesRef.current.map((z) =>
+          z.id === drag.zoneId ? { ...z, corners: nextCorners } : z,
+        ),
+      );
+      return;
+    }
+
+    if (drag.kind === 'move') {
+      const sc = drag.startCorners;
+      const dx = pt.x - drag.startPt.x;
+      const dy = pt.y - drag.startPt.y;
+      const minDx = -Math.min(...sc.map((c) => c.x));
+      const maxDx = 1 - Math.max(...sc.map((c) => c.x));
+      const minDy = -Math.min(...sc.map((c) => c.y));
+      const maxDy = 1 - Math.max(...sc.map((c) => c.y));
+      const sdx = clamp(dx, minDx, maxDx);
+      const sdy = clamp(dy, minDy, maxDy);
+      const nextCorners = sc.map((c) => ({ x: c.x + sdx, y: c.y + sdy })) as QuadCorners;
+      updateLocalZones(
+        localZonesRef.current.map((z) =>
+          z.id === drag.zoneId ? { ...z, corners: nextCorners } : z,
+        ),
+      );
     }
   };
 
   const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const wasPinching = touchPointersRef.current.size === 2;
     touchPointersRef.current.delete(e.pointerId);
+
+    // If one finger lifts after pinch, smoothly transition the remaining finger into 1-finger pan
+    if (wasPinching && touchPointersRef.current.size === 1) {
+      pinchRef.current = null;
+      const [remainId, remainPt] = Array.from(touchPointersRef.current.entries())[0];
+      const cur = viewRef.current;
+      activeDragRef.current = {
+        kind: 'pan',
+        startX: remainPt.x,
+        startY: remainPt.y,
+        startPanX: cur.panX,
+        startPanY: cur.panY,
+        pointerId: remainId,
+      };
+      return;
+    }
+
     if (touchPointersRef.current.size < 2) {
       pinchRef.current = null;
     }
+
     const drag = activeDragRef.current;
-    if (drag?.kind === 'corner') {
-      onZonesChange(
-        zones.map((z) =>
-          z.id === drag.zoneId ? { ...z, corners: normalizeQuadCorners(z.corners) } : z,
-        ),
-      );
+    if (drag && drag.pointerId === e.pointerId) {
+      if (drag.kind === 'corner' || drag.kind === 'edge' || drag.kind === 'move') {
+        isDraggingZoneRef.current = false;
+        commitZonesToParent(localZonesRef.current);
+      }
+      activeDragRef.current = null;
     }
-    activeDragRef.current = null;
   };
 
   const startScissorDrag = (e: React.PointerEvent) => {
     e.stopPropagation();
     e.preventDefault();
     setOpenMenu(null);
-    activeDragRef.current = { kind: 'scissor' };
-    try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore capture issues on older WebViews
-    }
+    activeDragRef.current = { kind: 'scissor', pointerId: e.pointerId };
   };
 
   const startCornerDrag = (
@@ -297,21 +683,48 @@ export function FullScreenZoneEditor({
     e.preventDefault();
     setOpenMenu(null);
     setSelectedZoneId(zoneId);
-    activeDragRef.current = { kind: 'corner', zoneId, cornerIdx };
-    try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore capture issues on older WebViews
-    }
+    isDraggingZoneRef.current = true;
+    activeDragRef.current = { kind: 'corner', zoneId, cornerIdx, pointerId: e.pointerId };
+  };
+
+  const startEdgeDrag = (e: React.PointerEvent, zone: ScanZone, side: EdgeSide) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setOpenMenu(null);
+    setSelectedZoneId(zone.id);
+    isDraggingZoneRef.current = true;
+    activeDragRef.current = {
+      kind: 'edge',
+      zoneId: zone.id,
+      side,
+      startPt: getStageNorm(e.clientX, e.clientY),
+      startCorners: cloneZones([zone])[0].corners,
+      pointerId: e.pointerId,
+    };
+  };
+
+  const startMoveDrag = (e: React.PointerEvent, zone: ScanZone) => {
+    e.stopPropagation();
+    e.preventDefault();
+    setOpenMenu(null);
+    setSelectedZoneId(zone.id);
+    isDraggingZoneRef.current = true;
+    activeDragRef.current = {
+      kind: 'move',
+      zoneId: zone.id,
+      startPt: getStageNorm(e.clientX, e.clientY),
+      startCorners: cloneZones([zone])[0].corners,
+      pointerId: e.pointerId,
+    };
   };
 
   // Make Selection Left / Right relative to the draggable vertical scissors line
   const handleMakeSelection = (side: 'left' | 'right') => {
     setOpenMenu(null);
     const sx = clamp(scissorX, 0.04, 0.96);
+    const current = localZonesRef.current;
 
-    // Prefer splitting an existing selection that spans across the scissors line
-    const spanning = [...zones].reverse().find((z) => {
+    const spanning = [...current].reverse().find((z) => {
       const r = getQuadXRange(normalizeQuadCorners(z.corners));
       return sx > r.minX + 0.03 && sx < r.maxX - 0.03;
     });
@@ -322,9 +735,8 @@ export function FullScreenZoneEditor({
       const u = findSplitUInQuad({ x: sx, y: midY }, clean) ?? 0.5;
       const safeU = clamp(u, 0.06, 0.94);
       const now = Date.now();
-      const newLabel = makeDefaultLabel(zones, labelPrefix);
+      const newLabel = makeDefaultLabel(current, labelPrefix);
       const basePhase = getZonePhaseCount(spanning);
-      const defaultNewPhase: 1 | 2 | 3 = 1;
 
       if (side === 'left') {
         const leftZone: ScanZone = {
@@ -334,16 +746,16 @@ export function FullScreenZoneEditor({
           corners: normalizeQuadCorners(getSubQuad(clean, 0, safeU, 0, 1)),
           isThreePhase: false,
           phaseMode: 'single',
-          phaseCount: defaultNewPhase,
+          phaseCount: 1,
         };
         const rightZone: ScanZone = {
           ...spanning,
           corners: normalizeQuadCorners(getSubQuad(clean, safeU, 1, 0, 1)),
           phaseCount: basePhase,
         };
-        const idx = zones.findIndex((z) => z.id === spanning.id);
-        const next = [...zones.slice(0, idx), leftZone, rightZone, ...zones.slice(idx + 1)];
-        onZonesChange(next);
+        const idx = current.findIndex((z) => z.id === spanning.id);
+        const next = [...current.slice(0, idx), leftZone, rightZone, ...current.slice(idx + 1)];
+        commitZonesToParent(next);
         setSelectedZoneId(leftZone.id);
         showToast(`${leftZone.label} created on Left`);
       } else {
@@ -359,19 +771,18 @@ export function FullScreenZoneEditor({
           corners: normalizeQuadCorners(getSubQuad(clean, safeU, 1, 0, 1)),
           isThreePhase: false,
           phaseMode: 'single',
-          phaseCount: defaultNewPhase,
+          phaseCount: 1,
         };
-        const idx = zones.findIndex((z) => z.id === spanning.id);
-        const next = [...zones.slice(0, idx), leftZone, rightZone, ...zones.slice(idx + 1)];
-        onZonesChange(next);
+        const idx = current.findIndex((z) => z.id === spanning.id);
+        const next = [...current.slice(0, idx), leftZone, rightZone, ...current.slice(idx + 1)];
+        commitZonesToParent(next);
         setSelectedZoneId(rightZone.id);
         showToast(`${rightZone.label} created on Right`);
       }
       return;
     }
 
-    // No spanning zone: create a fresh adjustable 4-corner selection to left or right of scissors
-    const newLabel = makeDefaultLabel(zones, labelPrefix);
+    const newLabel = makeDefaultLabel(current, labelPrefix);
     const x0 = side === 'left' ? 0.03 : sx;
     const w = side === 'left' ? Math.max(0.08, sx - 0.03) : Math.max(0.08, 0.97 - sx);
     const newZone: ScanZone = {
@@ -383,32 +794,51 @@ export function FullScreenZoneEditor({
       phaseMode: 'single',
       phaseCount: 1,
     };
-    onZonesChange([...zones, newZone]);
+    commitZonesToParent([...current, newZone]);
     setSelectedZoneId(newZone.id);
     showToast(`${newZone.label} created on ${side === 'left' ? 'Left' : 'Right'}`);
   };
 
   const handleAddFullSheetBox = () => {
     setOpenMenu(null);
+    const current = localZonesRef.current;
     const newZone: ScanZone = {
       id: `zone-${Date.now()}`,
-      label: makeDefaultLabel(zones, labelPrefix),
+      label: makeDefaultLabel(current, labelPrefix),
       type: 'data',
-      corners: rectToCorners(0.03, 0.03, 0.94, 0.94),
+      corners: rectToCorners(0.04, 0.04, 0.92, 0.92),
       isThreePhase: false,
       phaseMode: 'single',
       phaseCount: 1,
     };
-    onZonesChange([...zones, newZone]);
+    commitZonesToParent([...current, newZone]);
     setSelectedZoneId(newZone.id);
     showToast(`${newZone.label} added`);
+  };
+
+  const handleStraightenActive = () => {
+    setOpenMenu(null);
+    if (!activeZone) return;
+    const r = getQuadXRange(activeZone.corners);
+    const nextCorners = rectToCorners(
+      r.minX,
+      r.minY,
+      Math.max(MIN_SPAN, r.maxX - r.minX),
+      Math.max(MIN_SPAN, r.maxY - r.minY),
+    );
+    commitZonesToParent(
+      localZonesRef.current.map((z) =>
+        z.id === activeZone.id ? { ...z, corners: nextCorners } : z,
+      ),
+    );
+    showToast(`${activeZone.label} straightened`);
   };
 
   const handleDeleteActive = () => {
     setOpenMenu(null);
     if (!activeZone) return;
-    const next = zones.filter((z) => z.id !== activeZone.id);
-    onZonesChange(next);
+    const next = localZonesRef.current.filter((z) => z.id !== activeZone.id);
+    commitZonesToParent(next);
     setSelectedZoneId(next[0]?.id ?? null);
     showToast(`${activeZone.label} deleted`);
   };
@@ -416,14 +846,16 @@ export function FullScreenZoneEditor({
   const handleRenameActive = (nextName: string) => {
     setDraftRename(nextName);
     if (!activeZone) return;
-    onZonesChange(zones.map((z) => (z.id === activeZone.id ? { ...z, label: nextName } : z)));
+    commitZonesToParent(
+      localZonesRef.current.map((z) => (z.id === activeZone.id ? { ...z, label: nextName } : z)),
+    );
   };
 
   const handleApplyPreset = (preset: SelectionPresetRule) => {
     if (!activeZone) return;
     const pm: PhaseMode = preset.phaseCount === 1 ? 'single' : 'three_fast';
-    onZonesChange(
-      zones.map((z) =>
+    commitZonesToParent(
+      localZonesRef.current.map((z) =>
         z.id === activeZone.id
           ? {
               ...z,
@@ -444,8 +876,8 @@ export function FullScreenZoneEditor({
     if (!activeZone) return;
     const pm: PhaseMode =
       phaseCount === 1 ? 'single' : allThree ? 'three_all' : 'three_fast';
-    onZonesChange(
-      zones.map((z) =>
+    commitZonesToParent(
+      localZonesRef.current.map((z) =>
         z.id === activeZone.id
           ? {
               ...z,
@@ -462,12 +894,51 @@ export function FullScreenZoneEditor({
 
   if (!open) return null;
 
-  const imgAspect = imgSize.w / Math.max(1, imgSize.h);
-  const stageWidthStyle = zoom === 1 ? '100%' : `${Math.round(zoom * 100)}%`;
+  // Constant screen-size multiplier so dots, edges, badges & scissors stay crisp at any zoom (1x–6x)
+  const invScale = 1 / Math.max(1, view.zoom);
+  const scaledHeight = baseSize.h * view.zoom;
+  const visibleCenterY = clamp(
+    (vpSize.h / 2 - view.panY) / Math.max(1, scaledHeight),
+    0.08,
+    0.92,
+  );
+
+  // Active zone 8-point + center handle geometry
+  const activeEdges: Array<{ side: EdgeSide; pt: NormPoint; label: string; isHorizontal: boolean }> =
+    activeZone
+      ? [
+          {
+            side: 'top',
+            pt: midpoint(activeZone.corners[0], activeZone.corners[1]),
+            label: 'Drag top edge',
+            isHorizontal: true,
+          },
+          {
+            side: 'right',
+            pt: midpoint(activeZone.corners[1], activeZone.corners[2]),
+            label: 'Drag right edge',
+            isHorizontal: false,
+          },
+          {
+            side: 'bottom',
+            pt: midpoint(activeZone.corners[2], activeZone.corners[3]),
+            label: 'Drag bottom edge',
+            isHorizontal: true,
+          },
+          {
+            side: 'left',
+            pt: midpoint(activeZone.corners[3], activeZone.corners[0]),
+            label: 'Drag left edge',
+            isHorizontal: false,
+          },
+        ]
+      : [];
+
+  const activeCenter = activeZone ? getQuadCenter(activeZone.corners) : null;
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col select-none"
+      className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col select-none overflow-hidden"
       style={{
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
@@ -476,8 +947,8 @@ export function FullScreenZoneEditor({
       aria-modal="true"
       aria-label="Full-screen photo selection editor"
     >
-      {/* Compact minimal top overlay controls — keeps 90%+ screen for the photo */}
-      <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-slate-900/95 border-b border-slate-800">
+      {/* Compact minimal top overlay controls — keeps ~90% screen for the photo */}
+      <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-slate-900/95 border-b border-slate-800 z-20">
         <div className="min-w-0 flex items-center gap-2">
           <button
             type="button"
@@ -492,7 +963,7 @@ export function FullScreenZoneEditor({
               {activeZone ? `${activeZone.label} · ${getZonePhaseLabel(activeZone)}` : 'Photo Selection'}
             </div>
             <div className="text-[10px] text-slate-400 truncate">
-              Pinch zoom · Drag scissors to split · {zones.length} sel
+              Pinch zoom · Drag photo · 4 corners + 4 sides + move
             </div>
           </div>
         </div>
@@ -500,7 +971,11 @@ export function FullScreenZoneEditor({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setZoom((z) => clamp(Number((z - 0.5).toFixed(2)), 1, 4))}
+            onClick={() => {
+              const vp = viewportRef.current?.getBoundingClientRect();
+              if (!vp) return;
+              zoomAtClientPoint(vp.left + vp.width / 2, vp.top + vp.height / 2, view.zoom - 0.6);
+            }}
             className="w-8 h-8 rounded-lg bg-slate-800 text-slate-200 flex items-center justify-center hover:bg-slate-700"
             aria-label="Zoom out"
           >
@@ -508,15 +983,19 @@ export function FullScreenZoneEditor({
           </button>
           <button
             type="button"
-            onClick={() => setZoom(1)}
+            onClick={() => resetViewToFit(vpSize.w, vpSize.h, imgSize.w, imgSize.h)}
             className="px-2 h-8 rounded-lg bg-slate-800 text-[11px] font-mono text-amber-300"
-            title="Reset zoom"
+            title="Reset zoom & pan"
           >
-            {zoom.toFixed(1)}×
+            {view.zoom.toFixed(1)}×
           </button>
           <button
             type="button"
-            onClick={() => setZoom((z) => clamp(Number((z + 0.5).toFixed(2)), 1, 4))}
+            onClick={() => {
+              const vp = viewportRef.current?.getBoundingClientRect();
+              if (!vp) return;
+              zoomAtClientPoint(vp.left + vp.width / 2, vp.top + vp.height / 2, view.zoom + 0.6);
+            }}
             className="w-8 h-8 rounded-lg bg-slate-800 text-slate-200 flex items-center justify-center hover:bg-slate-700"
             aria-label="Zoom in"
           >
@@ -525,29 +1004,31 @@ export function FullScreenZoneEditor({
         </div>
       </div>
 
-      {/* Full-Screen Pinch-Zoomable Photo Viewport */}
+      {/* True Focal-Point Pinch-Zoom & Edge-to-Edge Pannable Photo Viewport */}
       <div
         ref={viewportRef}
+        onPointerDownCapture={handleViewportPointerDownCapture}
         onPointerDown={handleViewportPointerDown}
         onPointerMove={handleViewportPointerMove}
         onPointerUp={handleViewportPointerUp}
         onPointerCancel={handleViewportPointerUp}
-        onClick={() => {
-          if (openMenu) setOpenMenu(null);
-        }}
-        className="relative flex-1 min-h-0 overflow-auto bg-black flex items-start justify-center p-1 sm:p-2"
-        style={{ touchAction: zoom > 1 ? 'pan-x pan-y pinch-zoom' : 'pinch-zoom' }}
+        className="relative flex-1 min-h-0 overflow-hidden bg-black touch-none cursor-grab active:cursor-grabbing"
+        style={{ touchAction: 'none' }}
       >
         {!imgReady ? (
-          <div className="m-auto text-xs text-slate-400">Loading full-screen photo…</div>
+          <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400">
+            Loading full-screen photo…
+          </div>
         ) : (
           <div
             ref={stageRef}
-            className="relative shrink-0 mx-auto my-auto bg-white"
+            className="absolute top-0 left-0 bg-white will-change-transform"
             style={{
-              width: stageWidthStyle,
-              maxWidth: zoom === 1 ? '100%' : 'none',
-              aspectRatio: `${imgAspect}`,
+              width: `${baseSize.w}px`,
+              height: `${baseSize.h}px`,
+              transformOrigin: '0 0',
+              transform: `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.zoom})`,
+              touchAction: 'none',
             }}
           >
             <canvas
@@ -559,53 +1040,47 @@ export function FullScreenZoneEditor({
               }}
             />
 
-            {/* SVG polygons + live backup-phase dividers + full-height vertical dotted scissor line */}
+            {/* SVG polygons + live backup-phase dividers + vertical dotted scissor line */}
             <svg
               className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
             >
-              {zones.map((z) => {
+              {localZones.map((z) => {
                 const isSelected = z.id === activeZone?.id;
                 const pc = getZonePhaseCount(z);
                 const showBackup = pc >= 2 && z.phaseMode !== 'three_all';
-                const ratio = pc === 2 ? 0.5 : Math.max(0.15, Math.min(1, rules.threePhaseSliceRatio || 1 / 3));
+                const ratio =
+                  pc === 2 ? 0.5 : Math.max(0.15, Math.min(1, rules.threePhaseSliceRatio || 1 / 3));
                 const backupQuad = showBackup ? getSubQuad(z.corners, ratio, 1, 0, 1) : null;
                 const divTop = showBackup ? lerpPoint(z.corners[0], z.corners[1], ratio) : null;
                 const divBot = showBackup ? lerpPoint(z.corners[3], z.corners[2], ratio) : null;
-                const center = getQuadCenter(z.corners);
 
                 return (
                   <g key={z.id}>
                     <polygon
                       points={pointsAttr(z.corners)}
-                      fill={isSelected ? 'rgba(37, 99, 235, 0.16)' : 'rgba(15, 23, 42, 0.08)'}
+                      fill={isSelected ? 'rgba(14, 165, 233, 0.14)' : 'rgba(15, 23, 42, 0.08)'}
                       stroke={isSelected ? '#38BDF8' : '#60A5FA'}
-                      strokeWidth={isSelected ? '1.3' : '0.8'}
+                      strokeWidth={isSelected ? '2.2' : '1.4'}
+                      strokeDasharray={isSelected ? undefined : '4 3'}
                       vectorEffect="non-scaling-stroke"
                     />
                     {backupQuad && divTop && divBot && (
                       <>
-                        <polygon points={pointsAttr(backupQuad)} fill="rgba(245, 158, 11, 0.16)" />
+                        <polygon points={pointsAttr(backupQuad)} fill="rgba(245, 158, 11, 0.15)" />
                         <line
                           x1={divTop.x * 100}
                           y1={divTop.y * 100}
                           x2={divBot.x * 100}
                           y2={divBot.y * 100}
                           stroke="#F59E0B"
-                          strokeWidth="1"
-                          strokeDasharray="2 1.5"
+                          strokeWidth="1.5"
+                          strokeDasharray="3 2"
                           vectorEffect="non-scaling-stroke"
                         />
                       </>
                     )}
-                    {/* Subtle cross-hair label center hint */}
-                    <circle
-                      cx={center.x * 100}
-                      cy={center.y * 100}
-                      r="0.4"
-                      fill={isSelected ? '#38BDF8' : '#60A5FA'}
-                    />
                   </g>
                 );
               })}
@@ -617,38 +1092,69 @@ export function FullScreenZoneEditor({
                 x2={scissorX * 100}
                 y2={100}
                 stroke="#F59E0B"
-                strokeWidth="2"
-                strokeDasharray="3 2.2"
+                strokeWidth="2.2"
+                strokeDasharray="4 3"
                 vectorEffect="non-scaling-stroke"
               />
             </svg>
 
-            {/* Selection badges (tap to activate) */}
-            {zones.map((z) => {
+            {/* Selection name badges (tap to activate that selection; constant screen size) */}
+            {localZones.map((z) => {
               const isSelected = z.id === activeZone?.id;
               const lp = z.corners[0];
               return (
                 <button
                   key={`lbl-${z.id}`}
                   type="button"
-                  onClick={(e) => {
+                  onPointerDown={(e) => {
                     e.stopPropagation();
                     setSelectedZoneId(z.id);
+                    setOpenMenu(null);
                   }}
                   style={{
-                    left: `${clamp(lp.x, 0.02, 0.88) * 100}%`,
-                    top: `${clamp(lp.y, 0.03, 0.94) * 100}%`,
+                    left: `${clamp(lp.x, 0.01, 0.92) * 100}%`,
+                    top: `${clamp(lp.y, 0.02, 0.96) * 100}%`,
+                    transform: `translate(0, -100%) scale(${invScale})`,
+                    transformOrigin: 'left bottom',
                   }}
-                  className={`absolute -translate-y-full px-1.5 py-0.5 text-[10px] font-semibold rounded-t shadow whitespace-nowrap z-10 ${
-                    isSelected ? 'bg-blue-600 text-white' : 'bg-slate-900/85 text-slate-100'
+                  className={`absolute px-2 py-0.5 text-[11px] font-semibold rounded-t shadow-md whitespace-nowrap z-10 ${
+                    isSelected ? 'bg-sky-500 text-slate-950' : 'bg-slate-900/90 text-slate-100 border border-slate-600'
                   }`}
                 >
-                  {z.label} ({getZonePhaseCount(z)}P)
+                  {z.label} · {getZonePhaseCount(z)}P
                 </button>
               );
             })}
 
-            {/* 4 Corner Handles for Active Selection (generous 44px touch targets!) */}
+            {/* Inactive zone subtle corner dots (tap any to switch active selection) */}
+            {localZones
+              .filter((z) => z.id !== activeZone?.id)
+              .map((z) =>
+                ([0, 1, 2, 3] as const).map((idx) => {
+                  const pt = z.corners[idx];
+                  return (
+                    <button
+                      key={`ic-${z.id}-${idx}`}
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setSelectedZoneId(z.id);
+                      }}
+                      aria-label={`Select ${z.label}`}
+                      style={{
+                        left: `${pt.x * 100}%`,
+                        top: `${pt.y * 100}%`,
+                        transform: `translate(-50%, -50%) scale(${invScale})`,
+                      }}
+                      className="absolute w-7 h-7 flex items-center justify-center z-10 touch-none"
+                    >
+                      <span className="w-3 h-3 rounded-full bg-blue-400/75 border border-white/80 shadow" />
+                    </button>
+                  );
+                }),
+              )}
+
+            {/* ACTIVE SELECTION: 4 Corner Dots (TL, TR, BR, BL) — crisp constant size at any zoom */}
             {activeZone &&
               ([0, 1, 2, 3] as const).map((cornerIdx) => {
                 const pt = activeZone.corners[cornerIdx];
@@ -661,33 +1167,88 @@ export function FullScreenZoneEditor({
                     style={{
                       left: `${pt.x * 100}%`,
                       top: `${pt.y * 100}%`,
+                      transform: `translate(-50%, -50%) scale(${invScale})`,
                     }}
-                    className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center z-20 touch-none"
+                    className="absolute w-11 h-11 flex items-center justify-center z-30 touch-none cursor-move"
                   >
-                    <span className="w-5 h-5 rounded-full bg-sky-500 border-2 border-white shadow-lg" />
+                    <span className="w-5 h-5 rounded-full bg-sky-400 border-[2.5px] border-white shadow-[0_0_0_2px_rgba(2,6,23,0.75)] flex items-center justify-center">
+                      <span className="w-1.5 h-1.5 rounded-full bg-slate-950" />
+                    </span>
                   </button>
                 );
               })}
 
-            {/* Draggable Scissors Handle sitting on top & bottom of the vertical dotted line */}
+            {/* ACTIVE SELECTION: 4 Edge Midpoint Handles (Top, Right, Bottom, Left) */}
+            {activeZone &&
+              activeEdges.map((edge) => (
+                <button
+                  key={`e-${activeZone.id}-${edge.side}`}
+                  type="button"
+                  onPointerDown={(e) => startEdgeDrag(e, activeZone, edge.side)}
+                  aria-label={`${edge.label} of ${activeZone.label}`}
+                  style={{
+                    left: `${edge.pt.x * 100}%`,
+                    top: `${edge.pt.y * 100}%`,
+                    transform: `translate(-50%, -50%) scale(${invScale})`,
+                  }}
+                  className={`absolute w-11 h-11 flex items-center justify-center z-20 touch-none ${
+                    edge.isHorizontal ? 'cursor-ns-resize' : 'cursor-ew-resize'
+                  }`}
+                >
+                  <span
+                    className={`rounded-full bg-amber-400 border-2 border-white shadow-[0_0_0_1.5px_rgba(2,6,23,0.7)] ${
+                      edge.isHorizontal ? 'w-7 h-3' : 'w-3 h-7'
+                    }`}
+                  />
+                </button>
+              ))}
+
+            {/* ACTIVE SELECTION: Center Move Grip (shift entire selection smoothly) */}
+            {activeZone && activeCenter && (
+              <button
+                type="button"
+                onPointerDown={(e) => startMoveDrag(e, activeZone)}
+                aria-label={`Move entire ${activeZone.label} selection`}
+                style={{
+                  left: `${activeCenter.x * 100}%`,
+                  top: `${activeCenter.y * 100}%`,
+                  transform: `translate(-50%, -50%) scale(${invScale})`,
+                }}
+                className="absolute w-10 h-10 rounded-full bg-slate-950/75 border-2 border-sky-300 text-sky-200 shadow-lg flex items-center justify-center z-20 touch-none cursor-grab active:cursor-grabbing"
+              >
+                <Move className="w-4 h-4" />
+              </button>
+            )}
+
+            {/* Draggable Scissors Handle — tracks visible vertical center when zoomed so it's ALWAYS grabbable */}
             <button
               type="button"
               onPointerDown={startScissorDrag}
               aria-label="Drag scissors split line left or right"
-              style={{ left: `${scissorX * 100}%`, top: '12%' }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-amber-500 text-slate-950 border-2 border-white shadow-xl flex items-center justify-center z-30 touch-none cursor-ew-resize"
+              style={{
+                left: `${scissorX * 100}%`,
+                top: `${(view.zoom > 1.25 ? visibleCenterY : 0.14) * 100}%`,
+                transform: `translate(-50%, -50%) scale(${invScale})`,
+              }}
+              className="absolute w-11 h-11 rounded-full bg-amber-500 text-slate-950 border-2 border-white shadow-xl flex items-center justify-center z-40 touch-none cursor-ew-resize"
             >
               <Scissors className="w-5 h-5" />
             </button>
-            <button
-              type="button"
-              onPointerDown={startScissorDrag}
-              aria-label="Drag scissors split line left or right"
-              style={{ left: `${scissorX * 100}%`, top: '88%' }}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-amber-500/95 text-slate-950 border-2 border-white shadow-xl flex items-center justify-center z-30 touch-none cursor-ew-resize"
-            >
-              <Scissors className="w-4 h-4" />
-            </button>
+            {view.zoom <= 1.25 && (
+              <button
+                type="button"
+                onPointerDown={startScissorDrag}
+                aria-label="Drag scissors split line left or right"
+                style={{
+                  left: `${scissorX * 100}%`,
+                  top: '86%',
+                  transform: `translate(-50%, -50%) scale(${invScale})`,
+                }}
+                className="absolute w-9 h-9 rounded-full bg-amber-500/95 text-slate-950 border-2 border-white shadow-xl flex items-center justify-center z-40 touch-none cursor-ew-resize"
+              >
+                <Scissors className="w-4 h-4" />
+              </button>
+            )}
           </div>
         )}
 
@@ -699,9 +1260,9 @@ export function FullScreenZoneEditor({
         )}
       </div>
 
-      {/* Bottom Dropdown Toolbar — menus open UPWARD over the photo & scroll cleanly! */}
-      <div className="relative shrink-0 bg-slate-900 border-t border-slate-700 px-2 py-2">
-        {/* Menu A: Split / Actions Dropdown (renders upward over photo) */}
+      {/* Bottom Dropdown Toolbar — menus open UPWARD over the photo & scroll cleanly */}
+      <div className="relative shrink-0 bg-slate-900 border-t border-slate-700 px-2 py-2 z-20">
+        {/* Menu A: Split / Actions Dropdown */}
         {openMenu === 'split' && (
           <div className="absolute left-2 right-2 sm:right-auto sm:w-72 bottom-full mb-2 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-y-auto max-h-64 z-50 p-1.5 space-y-1 text-xs">
             <button
@@ -729,6 +1290,16 @@ export function FullScreenZoneEditor({
               <Plus className="w-4 h-4 shrink-0 text-sky-400" />
               <span>Add full-photo selection</span>
             </button>
+            {activeZone && (
+              <button
+                type="button"
+                onClick={handleStraightenActive}
+                className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-slate-800 text-slate-100 text-left"
+              >
+                <Square className="w-4 h-4 shrink-0 text-emerald-400" />
+                <span>Straighten box (Square {activeZone.label})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -761,11 +1332,11 @@ export function FullScreenZoneEditor({
                 <span>Delete {activeZone.label}</span>
               </button>
             )}
-            {zones.length > 0 && (
+            {localZones.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
-                  onZonesChange([]);
+                  commitZonesToParent([]);
                   setSelectedZoneId(null);
                   setOpenMenu(null);
                   showToast('All selections cleared');
@@ -779,7 +1350,7 @@ export function FullScreenZoneEditor({
           </div>
         )}
 
-        {/* Menu B: Selection Name & Saved Presets Dropdown (only when >= 1 selection) */}
+        {/* Menu B: Selection Name & Saved Presets Dropdown */}
         {openMenu === 'name' && activeZone && (
           <div className="absolute left-2 right-2 sm:left-1/4 sm:right-auto sm:w-80 bottom-full mb-2 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-y-auto max-h-72 z-50 p-2.5 space-y-2.5 text-xs">
             <div>
@@ -794,11 +1365,11 @@ export function FullScreenZoneEditor({
               />
             </div>
 
-            {zones.length > 1 && (
+            {localZones.length > 1 && (
               <div>
                 <div className="text-[11px] text-slate-400 mb-1">Switch active selection</div>
                 <div className="space-y-1">
-                  {zones.map((z) => (
+                  {localZones.map((z) => (
                     <button
                       key={z.id}
                       type="button"
@@ -851,7 +1422,7 @@ export function FullScreenZoneEditor({
           </div>
         )}
 
-        {/* Menu C: Phase Count (1 to 3) Dropdown (only when >= 1 selection) */}
+        {/* Menu C: Phase Count (1 to 3) Dropdown */}
         {openMenu === 'phase' && activeZone && (
           <div className="absolute left-2 right-2 sm:left-auto sm:right-20 sm:w-64 bottom-full mb-2 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-y-auto max-h-64 z-50 p-1.5 space-y-1 text-xs">
             <div className="px-2.5 py-1 text-[11px] text-slate-400">
@@ -889,7 +1460,6 @@ export function FullScreenZoneEditor({
 
         {/* Single-row mobile-friendly bottom button bar */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {/* a. Split / Make Left / Right dropdown */}
           <button
             type="button"
             onClick={() => setOpenMenu((m) => (m === 'split' ? null : 'split'))}
@@ -904,8 +1474,7 @@ export function FullScreenZoneEditor({
             <ChevronUp className={`w-3.5 h-3.5 transition-transform ${openMenu === 'split' ? 'rotate-180' : ''}`} />
           </button>
 
-          {/* b. Name dropdown (shown only when >= 1 selection) */}
-          {zones.length > 0 && activeZone && (
+          {localZones.length > 0 && activeZone && (
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'name' ? null : 'name'))}
@@ -921,8 +1490,7 @@ export function FullScreenZoneEditor({
             </button>
           )}
 
-          {/* c. Phase dropdown (1 to 3, shown only when >= 1 selection) */}
-          {zones.length > 0 && activeZone && (
+          {localZones.length > 0 && activeZone && (
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'phase' ? null : 'phase'))}
@@ -938,7 +1506,6 @@ export function FullScreenZoneEditor({
             </button>
           )}
 
-          {/* d. Done button */}
           <button
             type="button"
             onClick={onClose}
