@@ -1,0 +1,221 @@
+name: Build Android 7 APK (v1 + v2 Signed)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Server URL & Gemini API Key before building APK
+        env:
+          API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: |
+          BASE="${API_BASE_URL%/}"
+          if [ -z "$BASE" ]; then
+            echo "::error::Build stopped: Server URL (VITE_API_BASE_URL) missing! Pehle AI Studio me GEMINI_API_KEY (Settings > Secrets) daalkar app deploy/publish karo, phir GitHub Repo Secrets me VITE_API_BASE_URL daalkar build chalao."
+            exit 1
+          fi
+
+          STATUS_CODE=$(curl -sS -m 15 -o /tmp/key_status.json -w "%{http_code}" "$BASE/api/key-status" || echo "000")
+          if [ "$STATUS_CODE" != "200" ]; then
+            echo "::error::Build stopped: Server ($BASE/api/key-status) reachable nahi hai (HTTP $STATUS_CODE). Pehle live server deploy karo aur check karo ki usme GEMINI_API_KEY add hai."
+            exit 1
+          fi
+
+          KEY_COUNT=$(node -e '
+            const fs = require("fs");
+            try {
+              const data = JSON.parse(fs.readFileSync("/tmp/key_status.json", "utf8"));
+              if (typeof data.totalKeys !== "number") process.exit(2);
+              console.log(data.totalKeys);
+            } catch {
+              process.exit(2);
+            }
+          ' || echo "INVALID")
+
+          if [ "$KEY_COUNT" = "INVALID" ]; then
+            echo "::error::Build stopped: Server ne JSON reply nahi diya (shayad login-protected URL hai). Public deployed server URL use karo jahan GEMINI_API_KEY add ho."
+            exit 1
+          fi
+
+          if [ "$KEY_COUNT" -le 0 ]; then
+            echo "::error::Build stopped: Server par koi GEMINI_API_KEY nahi mili (totalKeys=0)! Pehle AI Studio Settings > Secrets me GEMINI_API_KEY daalkar aao, phir APK build chalao."
+            exit 1
+          fi
+
+          echo "API Key Check OK: Server par $KEY_COUNT Gemini key slot active hain."
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Java 17 (for Gradle / Android build)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install project dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build web app (Vite + PWA)
+        env:
+          # Set this in GitHub Repo -> Settings -> Secrets and variables -> Actions
+          # Example: https://your-deployed-app-url.run.app (NO trailing slash)
+          # Never put GEMINI_API_KEY in GitHub frontend secrets!
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+        run: npm run build
+
+      - name: Install Capacitor Android tooling (Android 7 / API 24 compatible)
+        run: npm install --no-save @capacitor/core@^6.1.0 @capacitor/cli@^6.1.0 @capacitor/android@^6.1.0
+
+      - name: Initialize Android project & sync web assets
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply Bijlighar launcher icons to Android mipmap folders
+        run: |
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y imagemagick
+          fi
+          SRC="public/pwa-512x512.png"
+          MASK_SRC="public/pwa-maskable-512x512.png"
+          if [ -f "$SRC" ]; then
+            RES="android/app/src/main/res"
+            for pair in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+              IFS=":" read -r dpi icon_px fg_px <<< "$pair"
+              DIR="$RES/mipmap-$dpi"
+              mkdir -p "$DIR"
+              convert "$SRC" -resize "${icon_px}x${icon_px}" "$DIR/ic_launcher.png"
+              convert "$SRC" -resize "${icon_px}x${icon_px}" \
+                \( +clone -alpha extract -draw "fill black polygon 0,0 0,$icon_px $icon_px,$icon_px $icon_px,0 fill white circle $((icon_px/2)),$((icon_px/2)) $((icon_px/2)),0" \) \
+                -alpha off -compose CopyOpacity -composite "$DIR/ic_launcher_round.png"
+              if [ -f "$MASK_SRC" ]; then
+                convert "$MASK_SRC" -resize "${fg_px}x${fg_px}" "$DIR/ic_launcher_foreground.png"
+              fi
+            done
+          fi
+
+      - name: Configure Android 7 (minSdkVersion 24) and v1 + v2 APK signing
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          node -e '
+            const fs = require("fs");
+
+            // 1. Force Android 7.0 (Nougat) minimum SDK = 24
+            const varsPath = "android/variables.gradle";
+            if (fs.existsSync(varsPath)) {
+              let v = fs.readFileSync(varsPath, "utf8");
+              v = v.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 24");
+              fs.writeFileSync(varsPath, v, "utf8");
+              console.log("Updated variables.gradle: minSdkVersion = 24");
+            }
+
+            // 2. Patch android/app/build.gradle for v1 + v2 signing (debug + optional release)
+            const gradlePath = "android/app/build.gradle";
+            let g = fs.readFileSync(gradlePath, "utf8");
+            g = g.replace(/minSdkVersion\s+\d+/g, "minSdkVersion 24");
+
+            const signingBlock = `
+                signingConfigs {
+                    debug {
+                        v1SigningEnabled true
+                        v2SigningEnabled true
+                    }
+                    release {
+                        def ksFile = file("release.keystore")
+                        if (ksFile.exists() && System.getenv("KEYSTORE_PASSWORD")) {
+                            storeFile ksFile
+                            storePassword System.getenv("KEYSTORE_PASSWORD")
+                            keyAlias System.getenv("KEY_ALIAS")
+                            keyPassword System.getenv("KEY_PASSWORD")
+                        }
+                        v1SigningEnabled true
+                        v2SigningEnabled true
+                    }
+                }
+            `;
+
+            if (!g.includes("v1SigningEnabled true")) {
+              if (g.includes("buildTypes {")) {
+                g = g.replace("buildTypes {", signingBlock + "\n    buildTypes {");
+              }
+            }
+
+            if (process.env.HAS_KEYSTORE === "true") {
+              if (!g.includes("signingConfig signingConfigs.release")) {
+                g = g.replace(
+                  /buildTypes\s*\{\s*release\s*\{/,
+                  "buildTypes {\n        release {\n            signingConfig signingConfigs.release"
+                );
+              }
+            }
+
+            fs.writeFileSync(gradlePath, g, "utf8");
+            console.log("Patched android/app/build.gradle for v1 + v2 signing.");
+          '
+
+      - name: Decode release keystore (optional)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.keystore
+
+      - name: Build signed Release APK (when keystore secrets are configured)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.ANDROID_KEYSTORE_PASSWORD }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Build v1 + v2 signed Debug APK (no keystore required)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 == '' }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Copy & verify APK signature (v1 + v2)
+        run: |
+          mkdir -p apk-output
+          if [ -f android/app/build/outputs/apk/release/app-release.apk ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk apk-output/LogSheet-Scanner-Android7-release.apk
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk apk-output/LogSheet-Scanner-Android7-debug.apk
+          fi
+          ls -lh apk-output/
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose apk-output/*.apk | head -n 20 || true
+          fi
+
+      - name: Upload Android 7 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LogSheet-Scanner-Android7-APK
+          path: apk-output/*.apk
+          retention-days: 30

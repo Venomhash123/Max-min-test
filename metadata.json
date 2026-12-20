@@ -1,0 +1,6 @@
+{
+  "name": "LogSheet Scanner",
+  "description": "Extract handwritten digits from log sheet photos with Gemini Vision AI, review missing decimals, inspect raw AI output, and compute instant Min/Max stats.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
